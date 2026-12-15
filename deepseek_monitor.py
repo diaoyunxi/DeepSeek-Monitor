@@ -53,10 +53,6 @@ logger = logging.getLogger(__name__)
 # DeepSeek 登录页面 URL
 LOGIN_URL = "https://chat.deepseek.com/"
 
-# 允许执行的命令白名单（安全加固）
-ALLOWED_COMMANDS = {"ls", "cat", "echo", "date", "whoami", "pwd", "uname", "df", "free", "uptime"}
-
-
 # ── 命令白名单（安全策略）──────────────────────────────────────
 # 仅允许以下安全命令执行，其他命令一律拒绝，防止远程任意代码执行（CWE-78）
 ALLOWED_COMMANDS = frozenset(
@@ -87,8 +83,8 @@ ALLOWED_COMMANDS = frozenset(
     }
 )
 
-# 禁止的 shell 元字符（管道、重定向、命令替换等），防止命令注入
-_BLOCKED_META_PATTERN = re.compile(r"[|;\`\$()>&<\n\r]")
+# 命令执行改为 subprocess.run(parts, shell=False)：参数永远不会被 shell
+# 二次解析，因此不再需要（也不应该使用）一份永远列不全的元字符黑名单。
 
 
 class DeepSeekMonitor:
@@ -664,7 +660,11 @@ class DeepSeekMonitor:
             return None
 
     def _validate_command(self, command: str) -> tuple:
-        """校验命令是否在白名单内且不含危险字符。
+        """校验命令是否只由白名单可执行文件 + 普通参数组成。
+
+        命令来自 DeepSeek 对话消息（远程内容）。校验直接针对 shlex 解析出的
+        token 列表，实际执行也用同一份列表且 shell=False，因此参数中的
+        `; | $() `` 等字符只是字面字符串，不再具备执行能力，无需黑名单。
         Returns: (is_valid, reason)
         """
         if not command or not command.strip():
@@ -672,30 +672,30 @@ class DeepSeekMonitor:
         cmd_stripped = command.strip()
         if len(cmd_stripped) > 1024:
             return False, f"命令过长（{len(cmd_stripped)} 字符），最大 1024"
-        if _BLOCKED_META_PATTERN.search(cmd_stripped):
-            return False, "命令包含危险字符（管道/重定向/命令替换等）"
         try:
             parts = shlex.split(cmd_stripped)
         except ValueError as e:
             return False, f"命令解析失败: {e}"
         if not parts:
             return False, "命令为空"
-        base_cmd = parts[0].split("/")[-1]
+        base_cmd = parts[0]
+        # 不允许路径形式（./ls、/bin/ls、/tmp/x/ls）：shell=False 下这会直接
+        # 执行该文件，绕过「只跑 PATH 中白名单命令」的约束。
         if base_cmd not in ALLOWED_COMMANDS:
             return False, f"命令 '{base_cmd}' 不在白名单中。允许: {', '.join(sorted(ALLOWED_COMMANDS))}"
         return True, ""
 
     def _execute_bash_command(self, command: str) -> tuple:
         """
-        执行 bash 命令（带白名单校验）
+        执行已通过校验的命令（不经 shell）
 
         Args:
-            command: 要执行的命令
+            command: 要执行的命令（来自远端对话消息）
 
         Returns:
             (stdout, stderr, returncode) 元组
         """
-        # 安全校验：白名单 + 危险字符检查
+        # 安全校验：白名单可执行文件 + shlex token 直传
         is_valid, reason = self._validate_command(command)
         if not is_valid:
             logger.warning(f"命令被拒绝: {reason} | 原始命令: {command[:80]}")
@@ -703,13 +703,18 @@ class DeepSeekMonitor:
 
         logger.info(f"执行命令: {command}")
         try:
-            # 使用 bash -c 执行，确保参数正确传递
+            # 与 _validate_command 使用同一份 shlex 解析结果，且明确 shell=False。
+            # 原实现把「原始字符串」交给 bash -c 再解析一次，校验对象与实际
+            # 执行对象不一致（CWE-78 类脆弱面）：只能靠一份永远列不全的元字符
+            # 黑名单兜底，还会误拒 echo "a;b" 这类合法命令。
+            parts = shlex.split(command.strip())
             result = subprocess.run(
-                ["bash", "-c", command],
+                parts,
                 check=False,
                 capture_output=True,
                 text=True,
                 timeout=60,  # 60秒超时
+                shell=False,
             )
             # 截断超长输出防止 WebSocket 发送失败和内存压力 (CWE-770)
             MAX_OUTPUT_LENGTH = 50000
