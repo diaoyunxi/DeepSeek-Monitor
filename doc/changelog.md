@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - DeepSeek conversation monitoring via Selenium WebDriver
-- Dual-mode login (QR code and password)
-- Conversation extraction and content summarization
+- Dual-mode login (verification code and password)
+- Conversation extraction and @-command detection
 - Chrome process management with automatic cleanup
-- Configurable monitoring intervals and filters
+- Fixed 5-second polling interval and sender allowlist (authorized_senders)
