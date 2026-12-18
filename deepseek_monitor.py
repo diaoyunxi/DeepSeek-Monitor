@@ -9,11 +9,14 @@ DeepSeek 对话监控与命令执行工具
 import argparse
 import json
 import logging
+import os
 import re
 import shlex
 import shutil
 import signal
-import subprocess
+
+# 仅以参数列表调用固定命令，全部调用点另有 nosec 说明
+import subprocess  # nosec B404
 import time
 
 from selenium import webdriver
@@ -114,7 +117,24 @@ class DeepSeekMonitor:
         )
         # 安全修复：授权发送者列表，仅允许指定对话标题触发命令执行 (CWE-862)
         # 空列表表示允许所有发送者（向后兼容），非空时仅匹配的对话标题可执行命令
-        self.authorized_senders: list = self.config.get("authorized_senders", [])
+        # 字符串写法在 Python 里会被 `title not in "admin"` 当成子串匹配，
+        # 任意子串标题都能绕过授权；这里统一规范化，非法类型则 fail-closed。
+        senders = self.config.get("authorized_senders", [])
+        if isinstance(senders, str):
+            senders = [senders]
+        elif not isinstance(senders, (list, tuple, set)):
+            logger.error("authorized_senders 必须是列表或字符串，当前配置无效，将拒绝所有命令")
+            senders = None
+        self.authorized_senders: list | None = list(senders) if senders is not None else None
+
+    def _is_authorized(self, conv_title: str) -> bool:
+        "校验对话标题是否有权触发命令执行, None 表示配置非法, 拒绝全部"
+        if self.authorized_senders is None:
+            logger.error("authorized_senders 配置无效，拒绝所有命令执行")
+            return False
+        if not self.authorized_senders:
+            return True  # 空列表保持向后兼容：允许所有发送者
+        return conv_title in self.authorized_senders
 
     def _load_config(self, config_path: str) -> dict:
         """加载配置文件"""
@@ -128,6 +148,8 @@ class DeepSeekMonitor:
                 raise ValueError("phone 字段不能为空")
             # 密码登录需要 password，验证码登录需要 code（均须为非空字符串）
             login_type = config.get("login_type", "code")
+            if login_type not in ("code", "password"):
+                raise ValueError(f"login_type 只能是 'code' 或 'password'，当前值: {login_type!r}")
             if login_type == "password":
                 if "password" not in config:
                     raise ValueError("密码登录模式需要 password 字段")
@@ -153,12 +175,25 @@ class DeepSeekMonitor:
         """
         try:
             logger.info("正在清理残留的 Chrome 进程...")
-            # 杀死所有 chrome 和 chromedriver 进程
+            # 只清理本程序启动的 Chrome（按 --user-data-dir 精确匹配）与名为
+            # chromedriver 的进程。原实现 pkill -9 -f "chrome|chromedriver" 的 -f
+            # 匹配完整命令行，任何命令行里含 "chrome" 的无关进程（编辑器、CI 任务、
+            # 用户自己的浏览器）都会被误杀，模式本身也可能命中调用者。
+            profile = os.path.abspath(self.profile_dir or "./browser_profile")
+            chrome_pattern = "--user-data-dir=" + re.escape(profile)
+            # "--" 终止选项解析，避免以 "-" 开头的 pattern 被 pkill 当成选项
             subprocess.run(
-                ["pkill", "-9", "-f", "chrome|chromedriver"],
+                ["pkill", "-9", "-f", "--", chrome_pattern],
                 capture_output=True,
                 check=False,  # pkill 无匹配进程时返回非零，属正常情况
-            )
+                # 固定参数列表，不接受外部输入
+            )  # nosec B603, B607
+            subprocess.run(
+                ["pkill", "-9", "-x", "--", "chromedriver"],
+                capture_output=True,
+                check=False,
+                # 精确进程名，不使用 -f 宽匹配
+            )  # nosec B603, B607
             logger.info("Chrome 进程清理完成")
         except Exception as e:
             logger.warning(f"清理进程时出错: {e}")
@@ -495,8 +530,6 @@ class DeepSeekMonitor:
                     ]
 
                     # 过滤年份开头的内容（如 "2026-07", "2026-06"）
-                    import re
-
                     year_pattern = re.compile(r"^\d{4}[-/]\d{2}")
 
                     for raw_line in lines:
@@ -714,7 +747,8 @@ class DeepSeekMonitor:
                 capture_output=True,
                 text=True,
                 timeout=60,  # 60秒超时
-                shell=False,
+                # 命令已由 _validate_command 白名单校验并用 shlex 解析
+                shell=False,  # nosec B603
             )
             # 截断超长输出防止 WebSocket 发送失败和内存压力 (CWE-770)
             MAX_OUTPUT_LENGTH = 50000
@@ -947,12 +981,12 @@ class DeepSeekMonitor:
 
                                     if message and message.startswith("@"):
                                         # 安全修复：校验发送者是否在授权列表中 (CWE-862)
-                                        if self.authorized_senders and conv_title not in self.authorized_senders:
+                                        if not self._is_authorized(conv_title):
                                             logger.warning(
                                                 f"未授权的发送者 '{conv_title}' 尝试执行命令，已拒绝。"
                                                 f"授权列表: {self.authorized_senders}"
                                             )
-                                            self.processed_conversations.add(conv_url_id)
+                                            self._mark_processed(conv_url_id)
                                             continue
 
                                         # 提取命令
@@ -1028,12 +1062,18 @@ class DeepSeekMonitor:
                         else:
                             logger.info("未检测到新对话")
 
-                    # 更新上一秒的对话列表（存储URL ID）
+                    # 更新上一轮对话列表（存储 URL ID）
                     current_url_ids = {url_id for _, url_id in current_conversations}
-                    self.last_conversations = current_url_ids
-
-                    # 清理 processed_conversations 中已不在当前列表的过期条目，防止无限增长
-                    self.processed_conversations &= current_url_ids
+                    if current_url_ids:
+                        self.last_conversations = current_url_ids
+                    else:
+                        # 页面刷新抖动/选择器失效时可能返回空列表：保留上一轮快照与
+                        # 已处理记录，否则下一轮所有历史对话都会被当成「新对话」，
+                        # 其中的 @ 命令会被重新执行并再次回复（命令重放）。
+                        logger.warning("本轮未获取到对话列表，保留上一轮状态，跳过状态更新")
+                    # 不再用 processed_conversations &= current_url_ids 按当前列表裁剪：
+                    # 列表短暂缺失或只取到部分条目时会清空已处理记录，导致历史命令重放。
+                    # 内存增长由 _mark_processed() 的 _max_processed 上限淘汰控制。
                     reconnect_count = 0  # 重置重连计数
 
                 except Exception as e:

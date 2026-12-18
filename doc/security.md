@@ -33,11 +33,12 @@ If you discover a security vulnerability, please **do not** open a public issue.
 When deploying DeepSeek-Monitor:
 
 1. **Never expose the monitoring service to public networks**
-2. **Use environment variables** for all credentials (API keys, passwords)
+2. **Keep `config.json` out of version control** and restrict its file permissions; the program currently reads credentials from that file, not from environment variables
 3. **Run with minimal privileges** — do not run as root
 4. **Keep dependencies updated** — run `pip-audit -r requirements.txt` regularly
 5. **Review command whitelist** — only allow necessary commands in the whitelist
-6. **Enable logging** — monitor for suspicious activity
+6. **Set `authorized_senders` as a JSON list** of allowed conversation titles (a bare string is treated as a single-element list; an invalid type rejects all commands)
+7. **Enable logging** — monitor for suspicious activity
 
 ## Dependency Security
 
