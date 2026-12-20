@@ -970,6 +970,8 @@ class DeepSeekMonitor:
 
                     # 获取当前对话列表
                     current_conversations = self._get_conversations()
+                    # 本轮出现但直到结束仍未完成处理的新对话 ID，需在写回快照时排除
+                    unhandled_new_ids: set = set()
 
                     if self.is_first_run:
                         # 首次运行：必须拿到完整且稳定的列表才能建立基线。
@@ -997,6 +999,7 @@ class DeepSeekMonitor:
                         # 上一轮获取消息失败的对话仍需重试：即便它已被 last_conversations
                         # 视为「已知」，也应在下一轮重新取消息，直到成功或达到重试上限。
                         new_url_ids = (new_url_ids | self._pending_retry) & current_url_ids
+                        unhandled_new_ids = set(new_url_ids)
 
                         if new_url_ids:
                             # 找到新对话的标题
@@ -1097,7 +1100,13 @@ class DeepSeekMonitor:
                     # 更新上一轮对话列表（存储 URL ID）
                     current_url_ids = {url_id for _, url_id in current_conversations}
                     if current_url_ids:
-                        self.last_conversations = current_url_ids
+                        # 本轮被 [:3] 截断或点击失败而未完成处理的对话不能进入快照：
+                        # 一旦写进 last_conversations 且未进 processed_conversations，
+                        # 下一轮的 new_url_ids 会把它排除，其中的 @ 命令将永不执行。
+                        unhandled_new_ids -= self.processed_conversations
+                        if unhandled_new_ids:
+                            logger.info(f"本轮仍有 {len(unhandled_new_ids)} 个新对话待下轮处理")
+                        self.last_conversations = current_url_ids - unhandled_new_ids
                     else:
                         # 页面刷新抖动/选择器失效时可能返回空列表：保留上一轮快照与
                         # 已处理记录，否则下一轮所有历史对话都会被当成「新对话」，
