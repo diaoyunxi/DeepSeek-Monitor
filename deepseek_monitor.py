@@ -202,7 +202,7 @@ class DeepSeekMonitor:
             pid = self._driver_pid
             if pid:
                 if os.name == "nt":
-                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)  # nosec B603
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)  # nosec B603, B607
                 else:
                     try:
                         with open(f"/proc/{pid}/cmdline", "rb") as fh:
