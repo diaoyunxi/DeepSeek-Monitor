@@ -2,7 +2,7 @@
 """
 DeepSeek 对话监控与命令执行工具
 ================================
-功能：自动登录 DeepSeek，每秒监控对话列表变化，
+功能：自动登录 DeepSeek，每 5 秒监控对话列表变化，
 当发现新对话且消息以 @ 开头时，执行对应 bash 命令并回复结果。
 """
 
@@ -102,7 +102,7 @@ class DeepSeekMonitor:
         """
         self.config = self._load_config(config_path)
         self.driver: webdriver.Chrome | None = None
-        self.last_conversations: set = set()  # 上一秒的对话集合（存储url_id）
+        self.last_conversations: set = set()  # 上一轮轮询的对话集合（存储url_id）
         self.processed_conversations: set = set()  # 已处理过的对话集合（存储url_id）
         self._processed_order: list = []  # 按处理时间排序的 url_id 列表，用于清理
         self._max_processed: int = 5000  # 最大已处理对话数，防止内存无限增长
@@ -110,13 +110,17 @@ class DeepSeekMonitor:
         self.conversation_titles: dict = {}  # url_id -> title 的映射
         self._message_retry_counts: dict = {}  # url_id -> int: _get_latest_message 返回 None 时的重试计数
         self._pending_retry: set = set()  # url_id: 上一轮获取消息失败，下一轮需要重试（不被 last_conversations 吸收）
-        self.profile_dir = self.config.get("profile_dir", "./browser_profile")
+        # 启动 Chrome 与清理残留进程必须使用同一份归一化路径，否则相对路径
+        # 的旧进程不会被匹配到，会继续锁住 profile。
+        self.profile_dir = os.path.abspath(self.config.get("profile_dir", "./browser_profile"))
+        self._driver_pid = None  # 只终止本 monitor 启动的 chromedriver
+        self._first_poll_candidate = None  # 首次运行需稳定列表才能建立基线
         # 安全修复：动态查找 chromedriver，支持配置文件覆盖，避免硬编码路径
         self.chrome_driver_path = (
             self.config.get("chrome_driver_path") or shutil.which("chromedriver") or "/usr/local/bin/chromedriver"
         )
         # 安全修复：授权发送者列表，仅允许指定对话标题触发命令执行 (CWE-862)
-        # 空列表表示允许所有发送者（向后兼容），非空时仅匹配的对话标题可执行命令
+        # 空/缺失列表一律拒绝命令执行（fail closed），仅显式列出的标题可执行
         # 字符串写法在 Python 里会被 `title not in "admin"` 当成子串匹配，
         # 任意子串标题都能绕过授权；这里统一规范化，非法类型则 fail-closed。
         senders = self.config.get("authorized_senders", [])
@@ -133,7 +137,10 @@ class DeepSeekMonitor:
             logger.error("authorized_senders 配置无效，拒绝所有命令执行")
             return False
         if not self.authorized_senders:
-            return True  # 空列表保持向后兼容：允许所有发送者
+            # 缺失或空白名单必须 fail closed：否则任何能制造受监控对话的
+            # 第三方都能触发 @ 命令并读回本地文件内容。
+            logger.error("authorized_senders 为空，拒绝所有命令执行；请在配置中显式授权对话标题")
+            return False
         return conv_title in self.authorized_senders
 
     def _load_config(self, config_path: str) -> dict:
@@ -180,7 +187,9 @@ class DeepSeekMonitor:
             # 匹配完整命令行，任何命令行里含 "chrome" 的无关进程（编辑器、CI 任务、
             # 用户自己的浏览器）都会被误杀，模式本身也可能命中调用者。
             profile = os.path.abspath(self.profile_dir or "./browser_profile")
-            chrome_pattern = "--user-data-dir=" + re.escape(profile)
+            # 要求 profile 路径之后是空白或命令行结束：无锚定的子串会把
+            # "--user-data-dir=/tmp/my_profile_other" 之类无关 Chrome 一起杀掉。
+            chrome_pattern = "--user-data-dir=" + re.escape(profile) + r"([[:space:]]|$)"
             # "--" 终止选项解析，避免以 "-" 开头的 pattern 被 pkill 当成选项
             subprocess.run(
                 ["pkill", "-9", "-f", "--", chrome_pattern],
@@ -188,12 +197,20 @@ class DeepSeekMonitor:
                 check=False,  # pkill 无匹配进程时返回非零，属正常情况
                 # 固定参数列表，不接受外部输入
             )  # nosec B603, B607
-            subprocess.run(
-                ["pkill", "-9", "-x", "--", "chromedriver"],
-                capture_output=True,
-                check=False,
-                # 精确进程名，不使用 -f 宽匹配
-            )  # nosec B603, B607
+            # 只终止本 monitor 启动的 chromedriver，不能用 pkill -x 把同主机上
+            # 其它应用的 Selenium 会话一起杀掉；先校验 PID 未被复用。
+            pid = self._driver_pid
+            if pid:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)  # nosec B603
+                else:
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                            cmdline = fh.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+                        if "chromedriver" in cmdline.lower():
+                            os.kill(pid, signal.SIGKILL)
+                    except (OSError, ProcessLookupError):
+                        pass
             logger.info("Chrome 进程清理完成")
         except Exception as e:
             logger.warning(f"清理进程时出错: {e}")
@@ -221,6 +238,8 @@ class DeepSeekMonitor:
         # 创建 WebDriver 实例，使用已安装的 ChromeDriver
         service = Service(executable_path=self.chrome_driver_path)
         driver = webdriver.Chrome(service=service, options=chrome_options)
+        proc = getattr(service, "process", None)
+        self._driver_pid = getattr(proc, "pid", None)
         driver.set_page_load_timeout(30)
         driver.implicitly_wait(10)
         return driver
@@ -953,11 +972,24 @@ class DeepSeekMonitor:
                     current_conversations = self._get_conversations()
 
                     if self.is_first_run:
-                        # 首次运行：缓存所有现有对话，不处理
-                        logger.info(f"首次运行，缓存 {len(current_conversations)} 个现有对话")
-                        self.last_conversations = {url_id for _, url_id in current_conversations}
-                        self.processed_conversations = {url_id for _, url_id in current_conversations}
-                        self.is_first_run = False
+                        # 首次运行：必须拿到完整且稳定的列表才能建立基线。
+                        # 空列表或仍在不完整抓取中若直接标记完成，稍后出现的
+                        # 历史对话会被当成新对话，@ 命令被重新执行并再次回复。
+                        ids = {url_id for _, url_id in current_conversations}
+                        if not ids:
+                            logger.warning("首次运行未获得对话列表，等待完整列表后再建立基线")
+                        elif self._first_poll_candidate == ids:
+                            logger.info(f"首次运行，缓存 {len(ids)} 个现有对话")
+                            self.last_conversations = set(ids)
+                            # 统一走有界 helper，processed_conversations 与
+                            # _processed_order 都受 _max_processed 约束。
+                            for url_id in ids:
+                                self._mark_processed(url_id)
+                            self.is_first_run = False
+                            self._first_poll_candidate = None
+                        else:
+                            logger.info("首次运行：等待对话列表稳定以确认完整性")
+                            self._first_poll_candidate = ids
                     else:
                         # 后续运行：只处理新增的对话（基于URL ID）
                         current_url_ids = {url_id for _, url_id in current_conversations}
@@ -1041,7 +1073,7 @@ class DeepSeekMonitor:
                                                 f"对话 '{conv_title}' 获取消息连续失败 {retry_count} 次，"
                                                 f"标记为已处理以终止重试风暴"
                                             )
-                                            self.processed_conversations.add(conv_url_id)
+                                            self._mark_processed(conv_url_id)
                                             self._message_retry_counts.pop(conv_url_id, None)
                                             self._pending_retry.discard(conv_url_id)
                                         else:
@@ -1120,10 +1152,12 @@ class DeepSeekMonitor:
 
     def _mark_processed(self, url_id: str) -> None:
         """将对话标记为已处理，并在超出上限时淘汰最早记录"""
-        self.processed_conversations.add(url_id)
         self._pending_retry.discard(url_id)  # 已成功处理，不再需要重试
-        self._processed_order.append(url_id)
-        # 当已处理对话数超过上限，淘汰最早的记录
+        if url_id not in self.processed_conversations:
+            self.processed_conversations.add(url_id)
+            self._processed_order.append(url_id)
+        # 两个结构都受 _max_processed 约束：set 不会无限增长，order 也不会
+        # 因重复标记而积累历史条目。
         while len(self._processed_order) > self._max_processed:
             oldest = self._processed_order.pop(0)
             self.processed_conversations.discard(oldest)

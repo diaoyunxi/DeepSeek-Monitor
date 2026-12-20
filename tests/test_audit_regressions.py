@@ -3,7 +3,9 @@
 运行：python -m pytest tests -q
 """
 
+import io
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -36,6 +38,12 @@ class FakeDriver:
 def make_monitor(monkeypatch, config_path, script):
     """真实 DeepSeekMonitor + 真实 run() 主循环，只替换不触网的页面/驱动/耗时操作"""
     mon = m.DeepSeekMonitor(config_path)
+    # 主循环状态机用例默认授权脚本里出现的标题；显式配置
+    # authorized_senders 的用例不受影响。
+    if not mon.authorized_senders:
+        mon.authorized_senders = sorted(
+            {title for item in script if not isinstance(item, Exception) for title, _ in item}
+        )
     st = {"round": 0, "executed": [], "clicked": []}
     mon.driver = FakeDriver()
     monkeypatch.setattr(mon, "login", lambda: True)
@@ -68,10 +76,14 @@ def make_monitor(monkeypatch, config_path, script):
 # ---------------------------------------------------------------- 主循环状态机
 
 
+# 首轮基线需要连续两次相同的非空列表（确认列表完整），
+# 下面各脚本开头两项即"稳定基线期"。
 def test_refresh_blip_does_not_replay_history(monkeypatch, tmp_path):
     """列表短暂为空/不完整时，已处理记录不能被清空，否则历史 @ 命令会重放"""
+    base = [("@echo hello", "c1")]
     script = [
-        [("@echo hello", "c1")],
+        base,
+        base,  # 首次运行：稳定基线
         [("@echo hello", "c1"), ("@echo world", "c2")],
         [],  # 页面刷新抖动
         [("@echo hello", "c1"), ("@echo world", "c2")],
@@ -84,8 +96,10 @@ def test_refresh_blip_does_not_replay_history(monkeypatch, tmp_path):
 
 def test_partial_list_does_not_drop_processed(monkeypatch, tmp_path):
     """只取到部分对话时，不能把其它已处理对话的记录裁掉"""
+    base = [("@echo a", "c1")]
     script = [
-        [("@echo a", "c1")],
+        base,
+        base,
         [("@echo a", "c1"), ("@echo b", "c2")],
         [("@echo a", "c1")],  # c2 暂时不在列表里
         [("@echo a", "c1"), ("@echo b", "c2")],
@@ -97,7 +111,8 @@ def test_partial_list_does_not_drop_processed(monkeypatch, tmp_path):
 
 
 def test_empty_list_keeps_last_snapshot(monkeypatch, tmp_path):
-    script = [[("@echo a", "c1")], [], [("@echo a", "c1")]]
+    base = [("@echo a", "c1")]
+    script = [base, base, [], [("@echo a", "c1")]]
     mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
     mon.run()
     assert mon.last_conversations == {"c1"}
@@ -136,8 +151,11 @@ def test_list_senders_and_empty_list(tmp_path):
     mon = m.DeepSeekMonitor(write_config(tmp_path, authorized_senders=["a", "b"]))
     assert mon._is_authorized("a") is True
     assert mon._is_authorized("c") is False
+    # 空/缺失名单必须 fail closed，不能放行所有标题
     mon2 = m.DeepSeekMonitor(write_config(tmp_path, authorized_senders=[]))
-    assert mon2._is_authorized("any") is True
+    assert mon2._is_authorized("any") is False
+    mon3 = m.DeepSeekMonitor(write_config(tmp_path))
+    assert mon3._is_authorized("any") is False
 
 
 def test_invalid_sender_type_fails_closed(tmp_path):
@@ -147,7 +165,8 @@ def test_invalid_sender_type_fails_closed(tmp_path):
 
 
 def test_unauthorized_conversation_does_not_execute(monkeypatch, tmp_path):
-    script = [[], [("a", "c1")]]
+    base = [("seed", "c0")]
+    script = [base, base, [("seed", "c0"), ("a", "c1")]]
     mon, st = make_monitor(monkeypatch, write_config(tmp_path, authorized_senders="admin"), script)
     monkeypatch.setattr(mon, "_get_latest_message", lambda fallback_title="": "@echo hi")
     mon.run()
@@ -194,12 +213,57 @@ def test_process_cleanup_is_scoped(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: calls.append((a, kw)))
     mon._kill_stale_processes()
-    assert len(calls) == 2
-    patterns = [a[0] for a, _ in calls]
-    assert not any("chrome|chromedriver" in " ".join(p) for p in patterns)
-    assert "--user-data-dir=" in " ".join(patterns[0])
-    assert "-x" in patterns[1] and "chromedriver" in patterns[1]
-    assert all(kw.get("check") is False for _, kw in calls)
+    # 不再用 pkill -x chromedriver 误杀同主机其它 Selenium 会话
+    assert len(calls) == 1
+    args, kw = calls[0]
+    cmd = args[0]
+    assert cmd[:4] == ["pkill", "-9", "-f", "--"]
+    pattern = cmd[4]
+    profile = mon.profile_dir
+    # 精确断言匹配表达式只针对本 monitor 的 profile，且有路径边界，
+    # 不能出现 "chrome|chromedriver" 之类的宽泛替代分支。
+    assert pattern.startswith("--user-data-dir=")
+    assert profile.replace("-", r"\-") in pattern or profile in pattern
+    assert pattern.endswith(r"([[:space:]]|$)"), "缺少路径边界，会误杀同前缀的其它 profile"
+    assert "chrome|chromedriver" not in pattern
+    assert "|chrome" not in pattern
+    assert kw.get("check") is False
+
+
+def test_only_own_chromedriver_is_killed(monkeypatch, tmp_path):
+    mon = m.DeepSeekMonitor(write_config(tmp_path))
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: None)
+    killed = []
+    monkeypatch.setattr(m.os, "kill", lambda pid, sig: killed.append(pid))
+    # pid 对应进程不是 chromedriver 时不杀（防止 PID 复用误杀无关进程）
+    mon._driver_pid = 999999
+    monkeypatch.setattr("builtins.open", lambda *a, **k: io.BytesIO(b"/usr/bin/python3\0"))
+    mon._kill_stale_processes()
+    assert killed == []
+
+    monkeypatch.setattr("builtins.open", lambda *a, **k: io.BytesIO(b"/usr/local/bin/chromedriver\0--port=9515"))
+    mon._kill_stale_processes()
+    assert killed == [999999]
+    assert killed[0] == mon._driver_pid
+
+
+def test_profile_path_is_normalized_for_launch_and_cleanup(monkeypatch, tmp_path):
+    mon = m.DeepSeekMonitor(write_config(tmp_path, profile_dir="./my_profile"))
+    assert mon.profile_dir == os.path.abspath("./my_profile")
+    captured = {}
+
+    class FakeWebDriver:
+        def set_page_load_timeout(self, _):
+            pass
+
+        def implicitly_wait(self, _):
+            pass
+
+    monkeypatch.setattr(m.webdriver, "Chrome", lambda service, options: FakeWebDriver())
+    monkeypatch.setattr(m, "Service", lambda executable_path: type("S", (), {"process": None})())
+    monkeypatch.setattr(m.Options, "add_argument", lambda self, a: captured.setdefault("args", []).append(a))
+    mon._setup_driver()
+    assert f"--user-data-dir={mon.profile_dir}" in captured["args"]
 
 
 # ---------------------------------------------------------------- 命令白名单（防回归）
@@ -230,3 +294,78 @@ def test_ci_gates_are_effective():
     assert "pytest tests" in ci
     assert "pip install ruff bandit pytest" in ci
     assert "-x ./tests" in ci  # bandit 排除测试目录中的 assert
+
+
+# ---------------------------------------------------------------- 评审意见补充回归
+
+
+def test_first_poll_waits_for_stable_list(monkeypatch, tmp_path):
+    """首轮列表为空/不完整时不能标记完成，否则历史 @ 命令会被重放"""
+    script = [
+        [],
+        [("@echo old", "c1")],
+        [("@echo old", "c1")],  # 稳定后才建立基线
+    ]
+    mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
+    mon.run()
+    assert mon.is_first_run is False
+    assert mon.last_conversations == {"c1"}
+    assert st["executed"] == [], "基线建立前不能执行任何历史命令"
+
+
+def test_first_poll_empty_never_establishes_baseline(monkeypatch, tmp_path):
+    script = [[], [], []]
+    mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
+    mon.run()
+    assert mon.is_first_run is True
+    assert mon.last_conversations == set()
+    assert st["executed"] == []
+
+
+def test_missing_authorized_senders_blocks_execution(monkeypatch, tmp_path):
+    base = [("seed", "c0")]
+    script = [base, base, [("seed", "c0"), ("@echo hi", "c1")]]
+    mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
+    # 夹具会为状态机用例自动授权，此处显式还原为"配置缺失"语义
+    mon.authorized_senders = []
+    monkeypatch.setattr(mon, "_get_latest_message", lambda fallback_title="": "@echo hi")
+    mon.run()
+    assert st["executed"] == []
+
+
+def test_mark_processed_bounds_order_history(tmp_path):
+    mon = m.DeepSeekMonitor(write_config(tmp_path))
+    mon._max_processed = 3
+    for i in range(10):
+        mon._mark_processed(f"c{i}")
+        mon._mark_processed(f"c{i}")  # 重复标记不能让历史列表无限增长
+    assert len(mon._processed_order) <= mon._max_processed
+    assert len(mon.processed_conversations) <= mon._max_processed
+    assert mon._processed_order == ["c7", "c8", "c9"]
+
+
+def test_initial_large_baseline_stays_bounded(monkeypatch, tmp_path):
+    """首轮基线条目也必须走有界 helper，两个结构都不得超出上限"""
+    base = [(f"t{i}", f"c{i}") for i in range(10)]
+    mon, _st = make_monitor(monkeypatch, write_config(tmp_path), [base, base])
+    mon._max_processed = 3
+    mon.run()
+    assert len(mon.processed_conversations) <= 3
+    assert len(mon._processed_order) <= 3
+    assert set(mon._processed_order) == mon.processed_conversations
+
+
+def test_ci_gates_do_not_suppress_failures():
+    root = Path(__file__).resolve().parent.parent
+    for name in ("python-ci.yml", "python-lint.yml"):
+        text = (root / ".github/workflows" / name).read_text(encoding="utf-8")
+        assert "continue-on-error" not in text, f"{name} 不得让检查失败仍通过"
+        assert "|| true" not in text, f"{name} 不得吞掉命令失败"
+
+
+def test_docs_match_runtime_requirements():
+    root = Path(__file__).resolve().parent.parent
+    env = (root / "doc/02-环境要求.md").read_text(encoding="utf-8")
+    assert "Python 3.10+" in env and "3.8+" not in env
+    features = (root / "doc/01-功能特性.md").read_text(encoding="utf-8")
+    assert "每 5 秒" in features and "每秒" not in features
