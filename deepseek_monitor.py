@@ -2,18 +2,21 @@
 """
 DeepSeek 对话监控与命令执行工具
 ================================
-功能：自动登录 DeepSeek，每秒监控对话列表变化，
+功能：自动登录 DeepSeek，每 5 秒监控对话列表变化，
 当发现新对话且消息以 @ 开头时，执行对应 bash 命令并回复结果。
 """
 
 import argparse
 import json
 import logging
+import os
 import re
 import shlex
 import shutil
 import signal
-import subprocess
+
+# 仅以参数列表调用固定命令，全部调用点另有 nosec 说明
+import subprocess  # nosec B404
 import time
 
 from selenium import webdriver
@@ -99,7 +102,7 @@ class DeepSeekMonitor:
         """
         self.config = self._load_config(config_path)
         self.driver: webdriver.Chrome | None = None
-        self.last_conversations: set = set()  # 上一秒的对话集合（存储url_id）
+        self.last_conversations: set = set()  # 上一轮轮询的对话集合（存储url_id）
         self.processed_conversations: set = set()  # 已处理过的对话集合（存储url_id）
         self._processed_order: list = []  # 按处理时间排序的 url_id 列表，用于清理
         self._max_processed: int = 5000  # 最大已处理对话数，防止内存无限增长
@@ -107,14 +110,38 @@ class DeepSeekMonitor:
         self.conversation_titles: dict = {}  # url_id -> title 的映射
         self._message_retry_counts: dict = {}  # url_id -> int: _get_latest_message 返回 None 时的重试计数
         self._pending_retry: set = set()  # url_id: 上一轮获取消息失败，下一轮需要重试（不被 last_conversations 吸收）
-        self.profile_dir = self.config.get("profile_dir", "./browser_profile")
+        # 启动 Chrome 与清理残留进程必须使用同一份归一化路径，否则相对路径
+        # 的旧进程不会被匹配到，会继续锁住 profile。
+        self.profile_dir = os.path.abspath(self.config.get("profile_dir", "./browser_profile"))
+        self._driver_pid = None  # 只终止本 monitor 启动的 chromedriver
+        self._first_poll_candidate = None  # 首次运行需稳定列表才能建立基线
         # 安全修复：动态查找 chromedriver，支持配置文件覆盖，避免硬编码路径
         self.chrome_driver_path = (
             self.config.get("chrome_driver_path") or shutil.which("chromedriver") or "/usr/local/bin/chromedriver"
         )
         # 安全修复：授权发送者列表，仅允许指定对话标题触发命令执行 (CWE-862)
-        # 空列表表示允许所有发送者（向后兼容），非空时仅匹配的对话标题可执行命令
-        self.authorized_senders: list = self.config.get("authorized_senders", [])
+        # 空/缺失列表一律拒绝命令执行（fail closed），仅显式列出的标题可执行
+        # 字符串写法在 Python 里会被 `title not in "admin"` 当成子串匹配，
+        # 任意子串标题都能绕过授权；这里统一规范化，非法类型则 fail-closed。
+        senders = self.config.get("authorized_senders", [])
+        if isinstance(senders, str):
+            senders = [senders]
+        elif not isinstance(senders, (list, tuple, set)):
+            logger.error("authorized_senders 必须是列表或字符串，当前配置无效，将拒绝所有命令")
+            senders = None
+        self.authorized_senders: list | None = list(senders) if senders is not None else None
+
+    def _is_authorized(self, conv_title: str) -> bool:
+        "校验对话标题是否有权触发命令执行, None 表示配置非法, 拒绝全部"
+        if self.authorized_senders is None:
+            logger.error("authorized_senders 配置无效，拒绝所有命令执行")
+            return False
+        if not self.authorized_senders:
+            # 缺失或空白名单必须 fail closed：否则任何能制造受监控对话的
+            # 第三方都能触发 @ 命令并读回本地文件内容。
+            logger.error("authorized_senders 为空，拒绝所有命令执行；请在配置中显式授权对话标题")
+            return False
+        return conv_title in self.authorized_senders
 
     def _load_config(self, config_path: str) -> dict:
         """加载配置文件"""
@@ -128,6 +155,8 @@ class DeepSeekMonitor:
                 raise ValueError("phone 字段不能为空")
             # 密码登录需要 password，验证码登录需要 code（均须为非空字符串）
             login_type = config.get("login_type", "code")
+            if login_type not in ("code", "password"):
+                raise ValueError(f"login_type 只能是 'code' 或 'password'，当前值: {login_type!r}")
             if login_type == "password":
                 if "password" not in config:
                     raise ValueError("密码登录模式需要 password 字段")
@@ -153,12 +182,35 @@ class DeepSeekMonitor:
         """
         try:
             logger.info("正在清理残留的 Chrome 进程...")
-            # 杀死所有 chrome 和 chromedriver 进程
+            # 只清理本程序启动的 Chrome（按 --user-data-dir 精确匹配）与名为
+            # chromedriver 的进程。原实现 pkill -9 -f "chrome|chromedriver" 的 -f
+            # 匹配完整命令行，任何命令行里含 "chrome" 的无关进程（编辑器、CI 任务、
+            # 用户自己的浏览器）都会被误杀，模式本身也可能命中调用者。
+            profile = os.path.abspath(self.profile_dir or "./browser_profile")
+            # 要求 profile 路径之后是空白或命令行结束：无锚定的子串会把
+            # "--user-data-dir=/tmp/my_profile_other" 之类无关 Chrome 一起杀掉。
+            chrome_pattern = "--user-data-dir=" + re.escape(profile) + r"([[:space:]]|$)"
+            # "--" 终止选项解析，避免以 "-" 开头的 pattern 被 pkill 当成选项
             subprocess.run(
-                ["pkill", "-9", "-f", "chrome|chromedriver"],
+                ["pkill", "-9", "-f", "--", chrome_pattern],
                 capture_output=True,
                 check=False,  # pkill 无匹配进程时返回非零，属正常情况
-            )
+                # 固定参数列表，不接受外部输入
+            )  # nosec B603, B607
+            # 只终止本 monitor 启动的 chromedriver，不能用 pkill -x 把同主机上
+            # 其它应用的 Selenium 会话一起杀掉；先校验 PID 未被复用。
+            pid = self._driver_pid
+            if pid:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)  # nosec B603, B607
+                else:
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                            cmdline = fh.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+                        if "chromedriver" in cmdline.lower():
+                            os.kill(pid, signal.SIGKILL)
+                    except (OSError, ProcessLookupError):
+                        pass
             logger.info("Chrome 进程清理完成")
         except Exception as e:
             logger.warning(f"清理进程时出错: {e}")
@@ -186,6 +238,8 @@ class DeepSeekMonitor:
         # 创建 WebDriver 实例，使用已安装的 ChromeDriver
         service = Service(executable_path=self.chrome_driver_path)
         driver = webdriver.Chrome(service=service, options=chrome_options)
+        proc = getattr(service, "process", None)
+        self._driver_pid = getattr(proc, "pid", None)
         driver.set_page_load_timeout(30)
         driver.implicitly_wait(10)
         return driver
@@ -495,8 +549,6 @@ class DeepSeekMonitor:
                     ]
 
                     # 过滤年份开头的内容（如 "2026-07", "2026-06"）
-                    import re
-
                     year_pattern = re.compile(r"^\d{4}[-/]\d{2}")
 
                     for raw_line in lines:
@@ -714,7 +766,8 @@ class DeepSeekMonitor:
                 capture_output=True,
                 text=True,
                 timeout=60,  # 60秒超时
-                shell=False,
+                # 命令已由 _validate_command 白名单校验并用 shlex 解析
+                shell=False,  # nosec B603
             )
             # 截断超长输出防止 WebSocket 发送失败和内存压力 (CWE-770)
             MAX_OUTPUT_LENGTH = 50000
@@ -919,11 +972,24 @@ class DeepSeekMonitor:
                     current_conversations = self._get_conversations()
 
                     if self.is_first_run:
-                        # 首次运行：缓存所有现有对话，不处理
-                        logger.info(f"首次运行，缓存 {len(current_conversations)} 个现有对话")
-                        self.last_conversations = {url_id for _, url_id in current_conversations}
-                        self.processed_conversations = {url_id for _, url_id in current_conversations}
-                        self.is_first_run = False
+                        # 首次运行：必须拿到完整且稳定的列表才能建立基线。
+                        # 空列表或仍在不完整抓取中若直接标记完成，稍后出现的
+                        # 历史对话会被当成新对话，@ 命令被重新执行并再次回复。
+                        ids = {url_id for _, url_id in current_conversations}
+                        if not ids:
+                            logger.warning("首次运行未获得对话列表，等待完整列表后再建立基线")
+                        elif self._first_poll_candidate == ids:
+                            logger.info(f"首次运行，缓存 {len(ids)} 个现有对话")
+                            self.last_conversations = set(ids)
+                            # 统一走有界 helper，processed_conversations 与
+                            # _processed_order 都受 _max_processed 约束。
+                            for url_id in ids:
+                                self._mark_processed(url_id)
+                            self.is_first_run = False
+                            self._first_poll_candidate = None
+                        else:
+                            logger.info("首次运行：等待对话列表稳定以确认完整性")
+                            self._first_poll_candidate = ids
                     else:
                         # 后续运行：只处理新增的对话（基于URL ID）
                         current_url_ids = {url_id for _, url_id in current_conversations}
@@ -947,12 +1013,12 @@ class DeepSeekMonitor:
 
                                     if message and message.startswith("@"):
                                         # 安全修复：校验发送者是否在授权列表中 (CWE-862)
-                                        if self.authorized_senders and conv_title not in self.authorized_senders:
+                                        if not self._is_authorized(conv_title):
                                             logger.warning(
                                                 f"未授权的发送者 '{conv_title}' 尝试执行命令，已拒绝。"
                                                 f"授权列表: {self.authorized_senders}"
                                             )
-                                            self.processed_conversations.add(conv_url_id)
+                                            self._mark_processed(conv_url_id)
                                             continue
 
                                         # 提取命令
@@ -1007,7 +1073,7 @@ class DeepSeekMonitor:
                                                 f"对话 '{conv_title}' 获取消息连续失败 {retry_count} 次，"
                                                 f"标记为已处理以终止重试风暴"
                                             )
-                                            self.processed_conversations.add(conv_url_id)
+                                            self._mark_processed(conv_url_id)
                                             self._message_retry_counts.pop(conv_url_id, None)
                                             self._pending_retry.discard(conv_url_id)
                                         else:
@@ -1028,12 +1094,18 @@ class DeepSeekMonitor:
                         else:
                             logger.info("未检测到新对话")
 
-                    # 更新上一秒的对话列表（存储URL ID）
+                    # 更新上一轮对话列表（存储 URL ID）
                     current_url_ids = {url_id for _, url_id in current_conversations}
-                    self.last_conversations = current_url_ids
-
-                    # 清理 processed_conversations 中已不在当前列表的过期条目，防止无限增长
-                    self.processed_conversations &= current_url_ids
+                    if current_url_ids:
+                        self.last_conversations = current_url_ids
+                    else:
+                        # 页面刷新抖动/选择器失效时可能返回空列表：保留上一轮快照与
+                        # 已处理记录，否则下一轮所有历史对话都会被当成「新对话」，
+                        # 其中的 @ 命令会被重新执行并再次回复（命令重放）。
+                        logger.warning("本轮未获取到对话列表，保留上一轮状态，跳过状态更新")
+                    # 不再用 processed_conversations &= current_url_ids 按当前列表裁剪：
+                    # 列表短暂缺失或只取到部分条目时会清空已处理记录，导致历史命令重放。
+                    # 内存增长由 _mark_processed() 的 _max_processed 上限淘汰控制。
                     reconnect_count = 0  # 重置重连计数
 
                 except Exception as e:
@@ -1080,10 +1152,12 @@ class DeepSeekMonitor:
 
     def _mark_processed(self, url_id: str) -> None:
         """将对话标记为已处理，并在超出上限时淘汰最早记录"""
-        self.processed_conversations.add(url_id)
         self._pending_retry.discard(url_id)  # 已成功处理，不再需要重试
-        self._processed_order.append(url_id)
-        # 当已处理对话数超过上限，淘汰最早的记录
+        if url_id not in self.processed_conversations:
+            self.processed_conversations.add(url_id)
+            self._processed_order.append(url_id)
+        # 两个结构都受 _max_processed 约束：set 不会无限增长，order 也不会
+        # 因重复标记而积累历史条目。
         while len(self._processed_order) > self._max_processed:
             oldest = self._processed_order.pop(0)
             self.processed_conversations.discard(oldest)

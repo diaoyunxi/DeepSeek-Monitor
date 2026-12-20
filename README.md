@@ -4,7 +4,7 @@
 
 ## 功能特性
 
-- 🔄 每秒自动监控对话列表变化
+- 🔄 每 5 秒自动监控对话列表变化
 - 🔐 支持浏览器 Profile 持久化，无需重复登录
 - 🤖 自动检测以 `@` 开头的命令并执行
 - 📝 将命令执行结果自动回复到对话中
@@ -13,7 +13,7 @@
 
 ## 环境要求
 
-- Python 3.8+
+- Python 3.10+
 - Chrome/Chromium 浏览器
 - Google ChromeDriver（需与 Chrome 版本匹配）
 
@@ -72,22 +72,22 @@ pip install -r requirements.txt
 | `code` | 验证码模式必填 | 登录验证码 |
 | `password` | 密码模式必填 | 登录密码 |
 | `profile_dir` | ❌ | 浏览器 profile 目录，默认 `./browser_profile` |
+| `chrome_driver_path` | ❌ | ChromeDriver 路径，默认从 `PATH` 查找 |
+| `authorized_senders` | ❌ | 允许触发命令的对话标题列表；空列表=不限制 |
 
 **重要**：`config.json` 已在 `.gitignore` 中排除，请勿提交到版本库。
 
 ### 4. 安装 ChromeDriver
 
-程序已配置使用 `/usr/local/bin/chromedriver`，确保已安装：
+程序按 `config.json` 的 `chrome_driver_path`、`PATH` 中的 `chromedriver`
+动态查找，找不到时才回退到 `/usr/local/bin/chromedriver`，无需硬编码路径：
 
 ```bash
 # 检查 ChromeDriver 版本
 chromedriver --version
-
-# 如需重新安装（Chrome 151 对应 ChromeDriver 151）
-# 从 https://googlechromelabs.github.io/chrome-for-testing/ 下载
 ```
 
-### 4. 运行监控
+### 5. 运行监控
 
 ```bash
 # 默认 INFO 日志级别
@@ -104,7 +104,7 @@ python deepseek_monitor.py --log-level DEBUG
 程序启动后会：
 1. 自动打开 DeepSeek 登录页面
 2. 使用配置文件中的账号密码登录
-3. 每秒检查一次对话列表
+3. 每 5 秒检查一次对话列表
 4. 发现新对话时点击并检查消息内容
 5. 如果消息以 `@` 开头，执行对应命令并回复结果
 
