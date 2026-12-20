@@ -94,6 +94,17 @@ def test_refresh_blip_does_not_replay_history(monkeypatch, tmp_path):
     assert "c1" in mon.processed_conversations and "c2" in mon.processed_conversations
 
 
+def test_more_than_three_new_conversations_are_all_processed(monkeypatch, tmp_path):
+    """一轮超过 3 个新对话时，剩余对话不应被 last_conversations 吞掉"""
+    base = [("@echo seed", "c0")]
+    full = base + [(f"@echo c{i}", f"c{i}") for i in range(1, 6)]
+    script = [base, base, full, full, full, full]
+    mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
+    mon.run()
+    assert set(st["executed"]) == {f"echo c{i}" for i in range(1, 6)}
+    assert len(st["executed"]) == 5
+
+
 def test_partial_list_does_not_drop_processed(monkeypatch, tmp_path):
     """只取到部分对话时，不能把其它已处理对话的记录裁掉"""
     base = [("@echo a", "c1")]
