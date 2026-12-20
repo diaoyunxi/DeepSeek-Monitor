@@ -963,6 +963,9 @@ class DeepSeekMonitor:
         try:
             _max_iter = 1000000  # Safety limit
             while True:
+                # 本轮未被处理的新对话 ID；末尾更新 last_conversations 时必须
+                # 把它们排除，否则下一轮 new_url_ids 为空，这些命令永不执行。
+                unhandled_new_ids: set[str] = set()
                 try:
                     # 刷新页面获取最新对话列表
                     logger.info("刷新页面...")
@@ -1094,10 +1097,15 @@ class DeepSeekMonitor:
                         else:
                             logger.info("未检测到新对话")
 
+                        # 只处理前 3 个新对话/点击失败的都算未处理
+                        unhandled_new_ids = new_url_ids - self.processed_conversations
+                        if unhandled_new_ids:
+                            logger.info("本轮仍有 %d 个新对话待下一轮处理", len(unhandled_new_ids))
+
                     # 更新上一轮对话列表（存储 URL ID）
                     current_url_ids = {url_id for _, url_id in current_conversations}
                     if current_url_ids:
-                        self.last_conversations = current_url_ids
+                        self.last_conversations = current_url_ids - unhandled_new_ids
                     else:
                         # 页面刷新抖动/选择器失效时可能返回空列表：保留上一轮快照与
                         # 已处理记录，否则下一轮所有历史对话都会被当成「新对话」，
