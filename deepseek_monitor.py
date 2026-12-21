@@ -109,7 +109,8 @@ class DeepSeekMonitor:
         self.is_first_run: bool = True  # 是否首次运行
         self.conversation_titles: dict = {}  # url_id -> title 的映射
         self._message_retry_counts: dict = {}  # url_id -> int: _get_latest_message 返回 None 时的重试计数
-        self._pending_retry: set = set()  # url_id: 上一轮获取消息失败，下一轮需要重试（不被 last_conversations 吸收）
+        self._send_retry_counts: dict = {}  # url_id -> int: 回复发送失败时的重试计数
+        self._pending_retry: set = set()  # url_id: 上一轮获取消息或发送回复失败，下一轮需要重试（不被 last_conversations 吸收）
         # 启动 Chrome 与清理残留进程必须使用同一份归一化路径，否则相对路径
         # 的旧进程不会被匹配到，会继续锁住 profile。
         self.profile_dir = os.path.abspath(self.config.get("profile_dir", "./browser_profile"))
@@ -1059,12 +1060,30 @@ class DeepSeekMonitor:
                                         send_result = self._send_response(response)
                                         logger.info(f"发送回复完成: {'成功' if send_result else '失败'}")
 
-                                        if send_result:
-                                            # 等待2秒，确保回复已提交
-                                            import time
+                                        if not send_result:
+                                            # 命令已执行但回复发送失败：不能标记已处理，
+                                            # 否则命令结果永远不会送达，也不会被重试。
+                                            # 累计失败次数，达到上限后放弃，避免每轮无限重试。
+                                            failures = self._send_retry_counts.get(conv_url_id, 0) + 1
+                                            self._send_retry_counts[conv_url_id] = failures
+                                            max_send_retries = 3
+                                            if failures >= max_send_retries:
+                                                logger.error(
+                                                    f"对话 '{conv_title}' 回复连续发送失败 {failures} 次，放弃重试"
+                                                )
+                                                self._mark_processed(conv_url_id)
+                                            else:
+                                                logger.warning(
+                                                    f"对话 '{conv_title}' 回复发送失败"
+                                                    f"（第 {failures}/{max_send_retries} 次），下一轮重试"
+                                                )
+                                                self._pending_retry.add(conv_url_id)
+                                            continue
 
-                                            time.sleep(2)
+                                        # 等待2秒，确保回复已提交
+                                        import time
 
+                                        time.sleep(2)
                                         logger.info(f"已处理并回复对话: {conv_title}")
                                     elif message is None:
                                         # 获取消息时发生异常，累计重试次数；超过上限则标记为已处理，防止无限重试风暴
@@ -1161,6 +1180,7 @@ class DeepSeekMonitor:
     def _mark_processed(self, url_id: str) -> None:
         """将对话标记为已处理，并在超出上限时淘汰最早记录"""
         self._pending_retry.discard(url_id)  # 已成功处理，不再需要重试
+        self._send_retry_counts.pop(url_id, None)
         if url_id not in self.processed_conversations:
             self.processed_conversations.add(url_id)
             self._processed_order.append(url_id)
