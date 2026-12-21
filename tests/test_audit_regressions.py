@@ -380,3 +380,37 @@ def test_docs_match_runtime_requirements():
     assert "Python 3.10+" in env and "3.8+" not in env
     features = (root / "doc/01-功能特性.md").read_text(encoding="utf-8")
     assert "每 5 秒" in features and "每秒" not in features
+
+
+# ---------------------------------------------------------------- 回复发送失败重试
+
+
+def test_failed_reply_is_retried_instead_of_marked_processed(monkeypatch, tmp_path):
+    """回复发送失败不能标记已处理；下一轮应重新处理并送达结果"""
+    base = [("seed", "c0")]
+    script = [base, base] + [[("seed", "c0"), ("@echo hi", "c1")]] * 3
+    mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
+    attempts = {"n": 0}
+
+    def flaky_send(_text):
+        attempts["n"] += 1
+        return attempts["n"] >= 2
+
+    monkeypatch.setattr(mon, "_send_response", flaky_send)
+    mon.run()
+    assert st["executed"] == ["echo hi", "echo hi"], "发送失败后应重试处理"
+    assert "c1" in mon.processed_conversations
+    assert "c1" not in mon._pending_retry
+    assert mon._send_retry_counts == {}
+
+
+def test_reply_retry_gives_up_after_limit(monkeypatch, tmp_path):
+    """持续发送失败时按上限止损，不能每轮无限重试"""
+    base = [("seed", "c0")]
+    script = [base, base] + [[("seed", "c0"), ("@echo hi", "c1")]] * 6
+    mon, st = make_monitor(monkeypatch, write_config(tmp_path), script)
+    monkeypatch.setattr(mon, "_send_response", lambda _text: False)
+    mon.run()
+    assert len(st["executed"]) == 3
+    assert "c1" in mon.processed_conversations
+    assert "c1" not in mon._pending_retry
